@@ -2,8 +2,8 @@
 
 The broker walks a small ordered state machine per connection attempt: the
 protocol header, the advertised mechanism list, the policy sanctioned mechanism
-choice, the payload framing, the credential check, the authorisation identity and
-finally the per-connection failure budget that guards against online guessing.
+choice, the per-connection failure budget (lockout check), the payload framing,
+the credential check and finally the authorisation identity.
 """
 
 from __future__ import annotations
@@ -20,16 +20,19 @@ def _fail(reason):
 
 
 def _record_failure(state):
-    return
+    """Charge one failed credential-stage attempt against the connection."""
+    state["failures"] = state.get("failures", 0) + 1
 
 
 def parse_protocol_header(data):
-    """Validate the eight byte AMQP protocol header."""
+    """Validate the eight byte AMQP protocol header, byte for byte."""
     if not isinstance(data, (bytes, bytearray)):
         raise ValueError("protocol header must be bytes")
     if len(data) != len(PROTOCOL_HEADER):
         raise ValueError("protocol header must be eight bytes")
-    if bytes(data)[:4] != b"AMQP":
+    # The protocol name, major/minor version and revision must all match;
+    # checking only the leading "AMQP" would validate nothing at all.
+    if bytes(data) != PROTOCOL_HEADER:
         raise ValueError("unsupported protocol header")
     return {"protocol": "AMQP", "major": 0, "minor": 9, "revision": 1}
 
@@ -42,8 +45,9 @@ def parse_mechanism_field(field):
         text = bytes(field).decode("ascii")
     except UnicodeDecodeError as exc:
         raise ValueError("mechanism field must be ascii") from exc
-    items = text.split(" ")
-    return list(items)
+    # Split on single spaces, drop the empty segments produced by leading,
+    # trailing or repeated spaces, uppercase each name, keep the peer's order.
+    return [item.upper() for item in text.split(" ") if item]
 
 
 def select_mechanism(offered, policy):
@@ -56,12 +60,23 @@ def select_mechanism(offered, policy):
     if not isinstance(order, (list, tuple)) or not order:
         raise ValueError("policy needs a mechanism order")
     peer = policy.get("peer")
-    allowed = [item.upper() for item in order]
-    for candidate in offered:
+    offered_names = {
+        item.upper() for item in offered if isinstance(item, str) and item
+    }
+    # Strength is defined by the policy order, not by the order in which the
+    # peer advertised its mechanisms: walk the policy list and take the first
+    # candidate that both sides support and that the policy permits.
+    for candidate in order:
         if not isinstance(candidate, str) or not candidate:
             continue
-        if candidate in allowed:
-            return candidate
+        name = candidate.upper()
+        if name not in offered_names:
+            continue
+        # EXTERNAL is only usable when this very connection presented a peer
+        # certificate identity; otherwise skip it and keep looking.
+        if name == "EXTERNAL" and not (isinstance(peer, str) and peer):
+            continue
+        return name
     return None
 
 
@@ -81,7 +96,9 @@ def parse_plain_response(field):
     """Split a PLAIN response into exactly three NUL separated fields."""
     if not isinstance(field, (bytes, bytearray)):
         raise ValueError("PLAIN response must be bytes")
-    parts = bytes(field).split(b"\x00", 2)
+    # No maxsplit: any extra NUL makes the payload malformed. Truncating the
+    # remainder and carrying on would silently accept a frame the spec rejects.
+    parts = bytes(field).split(b"\x00")
     if len(parts) != 3:
         raise ValueError("PLAIN response must carry three fields")
     try:
@@ -111,12 +128,20 @@ def verify_plain(parsed, config):
         return {"ok": False, "reason": "password", "user": None}
     if not hmac.compare_digest(str(users[authcid]), password):
         return {"ok": False, "reason": "password", "user": None}
+    # Only once the credentials hold do we consider the authorisation identity:
+    # empty means "same as the authentication identity"; otherwise it must be
+    # that identity itself, or one the authzid table lets it act for.
     authzid = parsed.get("authzid")
-    if authzid != authcid:
+    if not isinstance(authzid, str):
+        return {"ok": False, "reason": "authzid", "user": None}
+    if authzid == "" or authzid == authcid:
+        effective = authcid
+    else:
         identities = allowed.get(authzid)
         if not isinstance(identities, (list, tuple)) or authcid not in identities:
             return {"ok": False, "reason": "authzid", "user": None}
-    return {"ok": True, "reason": None, "user": authzid}
+        effective = authzid
+    return {"ok": True, "reason": None, "user": effective}
 
 
 def verify_external(identity, config):
@@ -146,31 +171,47 @@ def authenticate(frame, config, state):
     if max_failures <= 0:
         raise ValueError("max_failures must be positive")
 
+    # 1. Protocol header: all eight bytes must match.
     try:
         parse_protocol_header(frame.get("header"))
     except ValueError:
         return _fail("header")
+
+    # 2. Advertised mechanism list.
     try:
         offered = parse_mechanism_field(frame.get("mechanisms"))
     except ValueError:
         return _fail("mechanisms")
     if not offered:
         return _fail("mechanisms")
-    mechanism = select_mechanism(offered, config)
+
+    # 3. Mechanism choice, policy order first. The certificate identity is a
+    # property of this connection, so the frame's peer overrides the config's.
+    policy = dict(config)
+    frame_peer = frame.get("peer")
+    if isinstance(frame_peer, str) and frame_peer:
+        policy["peer"] = frame_peer
+    mechanism = select_mechanism(offered, policy)
     if mechanism is None:
         return _fail("mechanism")
+
+    # 4. Lockout check, ahead of payload parsing: a locked connection receives
+    # the lockout verdict whatever it submits, and the count is left untouched.
+    if state.get("failures", 0) >= max_failures:
+        return _fail("locked")
+
     if mechanism == "PLAIN":
+        # 5. Payload framing: exactly three NUL separated fields.
         try:
             parsed = parse_plain_response(frame.get("response"))
         except ValueError:
             _record_failure(state)
             return _fail("payload")
+        # 6. Credential check and 7. authorisation identity.
         result = verify_plain(parsed, config)
         if not result["ok"]:
             _record_failure(state)
             return _fail(result["reason"])
-        if state.get("failures", 0) >= max_failures:
-            return _fail("locked")
         user = result["user"]
     else:
         result = verify_external(frame.get("peer"), config)
@@ -179,4 +220,6 @@ def authenticate(frame, config, state):
             return _fail(result["reason"])
         user = result["user"]
 
+    # A successful authentication resets the per-connection failure budget.
+    state["failures"] = 0
     return {"ok": True, "reason": None, "user": user, "mechanism": mechanism}
